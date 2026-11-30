@@ -2,92 +2,133 @@
 # -*- coding: utf-8 -*-
 
 from petsys import daqd, config
-from copy import deepcopy
-from time import sleep
+from time import sleep, strftime
 import argparse
+import itertools
+import math
 import os
-import pprint
+import shlex
+import shutil
+import sys
 
 
-def get_list(input_list):
+LAST_RUN = '/storage/TOFHIR2/last_run'
+RAW_DIR  = '/storage/TOFHIR2/raw'
+
+# settings for the ASICs given with --fix-asic (thresholds relative to the channel baseline)
+FIX_ASIC_SETTINGS = dict(ith1=20, ith2=7, ithe=1, attGain=2, delayE=0b1111111, trimT=15)
+
+# settings for the channels given with --fix-channels, on all ASICs (thresholds relative to the channel baseline)
+# --fix-channels has precedence over --fix-asic
+FIX_CHANNEL_SETTINGS = dict(ith1=10, ith2=10, ithe=1, attGain=2, delayE=0b1111111, trimT=15)
+
+
+#------------------------------
+# helpers for argument parsing
+
+# comma separated list of values and ranges:  "1,2,5-8"  or  "3.0-5.0:0.5"
+def parse_list(input_list, is_int):
         vals = []
-        comma_list = input_list.split(',')
-        for item in comma_list:
-                hyphen_list = item.split('-')
-                if len(hyphen_list) > 1:
-                        for i in range(int(hyphen_list[0]), int(hyphen_list[1])+1):
-                                vals.append(i)
-                else:
-                        vals.append(float(hyphen_list[0]))
+        for item in input_list.split(','):
+                item = item.strip()
+                try:
+                        if '-' in item:
+                                rng, _, step = item.partition(':')
+                                lo, hi = rng.split('-')
+                                lo, hi = float(lo), float(hi)
+                                step = float(step) if step else 1.
+                                if step <= 0 or hi < lo:
+                                        raise ValueError
+                                n = int(math.floor((hi - lo) / step + 1e-9))
+                                vals += [round(lo + i*step, 6) for i in range(n+1)]
+                        else:
+                                vals.append(float(item))
+                except ValueError:
+                        raise argparse.ArgumentTypeError("invalid item '%s' in list '%s'" % (item, input_list))
+        if is_int:
+                for v in vals:
+                        if not v.is_integer():
+                                raise argparse.ArgumentTypeError("non-integer value %g in list '%s'" % (v, input_list))
+                vals = [int(v) for v in vals]
         return vals
+
+def int_list(s):
+        return parse_list(s, True)
+
+def float_list(s):
+        return parse_list(s, False)
+
+def channel_list(s):
+        vals = int_list(s)
+        for v in vals:
+                if not 0 <= v <= 31:
+                        raise argparse.ArgumentTypeError("channel %d not in [0..31]" % v)
+        return vals
+
+def int_range(lo, hi):
+        def conv(s):
+                try:
+                        v = int(s)
+                except ValueError:
+                        raise argparse.ArgumentTypeError("'%s' is not an integer" % s)
+                if not lo <= v <= hi:
+                        raise argparse.ArgumentTypeError("%d not in [%d..%d]" % (v, lo, hi))
+                return v
+        return conv
+
+def binary(s):
+        try:
+                return int(s, 2)
+        except ValueError:
+                raise argparse.ArgumentTypeError("'%s' is not a binary string" % s)
+
 
 parser = argparse.ArgumentParser(description='Acquire SiPM data')
 parser.add_argument("--config", type=str, required=True, help="Configuration file")
-parser.add_argument("-o", type=str, dest="fileNamePrefix", required=False, help="Data filename (prefix)")
-parser.add_argument("--time", type=float, required=True, help="Acquisition time (in seconds)")
+parser.add_argument("-o", type=str, dest="fileNamePrefix", required=False, help="Data filename (prefix). If not given, the next run number from %s is used" % LAST_RUN)
+parser.add_argument("--time", type=float, required=True, help="Acquisition time per step (in seconds)")
 parser.add_argument("--enable-hw-trigger", dest="hwTrigger", action="store_true", help="Enable the hardware coincidence filter")
-parser.add_argument("--ith1", type=str, dest="ith1", required=True, help="comma separated values for ith1")
-parser.add_argument("--ith2", type=str, dest="ith2", required=True, help="comma separated values for ith2")
-parser.add_argument("--ithe", type=str, dest="ithe", required=True, help="comma separated values for ithe")
-parser.add_argument("--ith2rel", dest="ith2rel", action="store_true", help="relative ith2 threshold")
-parser.add_argument("--delayT", type=str, dest="delayT", required=False, help="delay for t branch [0..6]")
-parser.add_argument("--delayE", type=str, dest="delayE", required=False, help="delay for e branch [0..6]")
-parser.add_argument("--trimT", type=str, dest="trimT", required=False, help="trim for t branch [0..31]")
-parser.add_argument("--trimE", type=str, dest="trimE", required=False, help="trim for e branch [0..31]")
-parser.add_argument("--minq", type=str, dest="minq", required=False, help="minq: charge integration window")
-parser.add_argument("--maxq", type=str, dest="maxq", required=False, help="maxq: charge integration window")
-parser.add_argument("--attGain", type=int, dest="attGain", required=False, help="attenuator gain [0..7]")
-parser.add_argument("--ov", type=str, dest="ov", required=True, help="comma separated values for ov")
-parser.add_argument("--ovDrop", type=float, dest="ovDrop", required=False, help="compensation for ov drop")
+parser.add_argument("--ith1", type=int_list, dest="ith1", required=True, help="list of ith1 values, e.g. 5,10,20-25 or 10-30:5")
+parser.add_argument("--ith2", type=int_list, dest="ith2", required=True, help="list of ith2 values")
+parser.add_argument("--ithe", type=int_list, dest="ithe", required=True, help="list of ithe values")
+parser.add_argument("--ith2rel", dest="ith2rel", action="store_true", help="ith2 relative to ith1")
+parser.add_argument("--delayT", type=binary, dest="delayT", required=False, help="delay for t branch (binary string, e.g. 0001111)")
+parser.add_argument("--delayE", type=binary, dest="delayE", required=False, help="delay for e branch (binary string, e.g. 0001111)")
+parser.add_argument("--trimT", type=int_range(0, 31), dest="trimT", required=False, help="trim for t branch [0..31]")
+parser.add_argument("--trimE", type=int_range(0, 31), dest="trimE", required=False, help="trim for e branch [0..31]")
+parser.add_argument("--minq", type=int_range(0, 511), dest="minq", required=False, help="minq: charge integration window [0..511]")
+parser.add_argument("--maxq", type=int_range(0, 511), dest="maxq", required=False, help="maxq: charge integration window [0..511]")
+parser.add_argument("--attGain", type=int_range(0, 7), dest="attGain", required=False, help="attenuator gain [0..7]")
+parser.add_argument("--ov", type=float_list, dest="ov", required=True, help="list of ov values, e.g. 3.5,4.0 or 3.0-5.0:0.5")
+parser.add_argument("--ovDrop", type=float, dest="ovDrop", default=0., help="compensation for ov drop")
 parser.add_argument("--aldo", dest="aldo", action="store_true", help="switch for ALDO usage")
-parser.add_argument("--trigger", type=str, dest="trigger", required=False, help="trigger type (none, ext, int)")
-parser.add_argument("--freq", type=float, dest="freq", required=False, help="internal trigger frequency (in kHz)")
-parser.add_argument("--phase", type=float, dest="phase", required=False, help="trigger phase (in clk)")
-parser.add_argument("--prescale", type=int, dest="prescale", required=False, help="external trigger prescale [0..63]")
-parser.add_argument("--l1", dest="l1", action="store_true", help="Enable the L1 filtering")
-parser.add_argument("--enable-channels", dest="enChannels", required=False, help="comma separated vector of enabled channels")
-parser.add_argument("--fix-channels", dest="fixChannels", required=False, help="comma separated vector of channels for which ith1 is fixed at 30")
+parser.add_argument("--trigger", type=str, dest="trigger", choices=["none", "ext", "int"], default="none", help="trigger type")
+parser.add_argument("--freq", type=float, dest="freq", required=False, help="internal trigger frequency (in kHz), required with --trigger int")
+parser.add_argument("--phase", type=float, dest="phase", required=False, help="trigger phase (in clk), required with --trigger int")
+parser.add_argument("--prescale", type=int, dest="prescale", required=False, help="external trigger prescale [0..63] (currently ignored)")
+parser.add_argument("--l1", dest="l1", action="store_true", help="Enable the L1 filtering (currently ignored)")
+parser.add_argument("--enable-channels", type=channel_list, dest="enChannels", required=False, help="list of enabled channels (all if not given)")
+parser.add_argument("--fix-channels", type=channel_list, dest="fixChannels", required=False, help="list of channels (on all ASICs) whose thresholds, attenuator gain, delayE and trimT are kept fixed (values in FIX_CHANNEL_SETTINGS)")
+parser.add_argument("--fix-asic", type=int_list, dest="fixAsic", required=False, help="list of chipIDs whose thresholds, attenuator gain, delayE and trimT are kept fixed (values in FIX_ASIC_SETTINGS)")
+parser.add_argument("--ext-trigger-channel", type=int, nargs=2, dest="extTrigger", metavar=("ASIC", "CHANNEL"), required=False, help="chipID and channel used to timetag the external trigger pulses, required with --trigger ext")
 parser.add_argument("--wait", dest="wait", action="store_true", help="wait 60 sec. before starting the run")
 
 #------------------------
 # parsing input arguments
 args = parser.parse_args()
 
-ith1_list = get_list(args.ith1)
-ith2_list = get_list(args.ith2)
-ithe_list = get_list(args.ithe)
-ov_list   = get_list(args.ov)
+if args.trigger == "int" and (args.freq is None or args.phase is None):
+        parser.error("--trigger int requires --freq and --phase")
+if args.trigger == "ext":
+        if args.extTrigger is None:
+                parser.error("--trigger ext requires --ext-trigger-channel ASIC CHANNEL")
+        if not 0 <= args.extTrigger[1] <= 31:
+                parser.error("--ext-trigger-channel: channel %d not in [0..31]" % args.extTrigger[1])
+if args.l1 or args.prescale is not None:
+        print("[WARNING] --l1 and --prescale are currently ignored")
 
-ovDrop = 0.
-if args.ovDrop:
-        ovDrop = args.ovDrop
-
-if( args.enChannels ):
-        args.enChannels = args.enChannels.split(',')
-
-if( args.fixChannels ):
-        args.fixChannels = args.fixChannels.split(',')
-
-run = -1
-if not args.fileNamePrefix:
-        with open('/storage/TOFHIR2/last_run') as f:
-                runs = [int(x) for x in next(f).split()]
-                run = str(runs[0]+1)
-                os.remove('/storage/TOFHIR2/last_run')
-                with open('/storage/TOFHIR2/last_run','w+') as f:
-                        f.write(run)
-        args.fileNamePrefix = "/storage/TOFHIR2/raw/run%04d" % (int(run))
-else:
-        run = args.fileNamePrefix
-
-
-#---------------------
-# copy the config file
-os.system('cp %s /storage/TOFHIR2/raw/config_run%s.ini'%(args.config,str(run)))
-configCopy = open('/storage/TOFHIR2/raw/config_run%s.ini'%str(run), 'a')
-configCopy.write(pprint.pformat(args))
-configCopy.write('\n')
-configCopy.close()
+fixAsics    = set(args.fixAsic or [])
+fixChannels = set(args.fixChannels or [])
 
 
 #-----------------------------
@@ -100,198 +141,248 @@ systemConfig = config.ConfigFromFile(args.config, loadMask=mask)
 
 daqd = daqd.Connection()
 daqd.initializeSystem()
-systemConfig.loadToHardware(daqd, bias_enable=config.APPLY_BIAS_OFF)
+systemConfig.loadToHardware(daqd, bias_enable=config.APPLY_BIAS_OFF, hw_trigger_enable=args.hwTrigger)
 
 asicsConfig = daqd.getAsicsConfig()
 activeAsics = daqd.getActiveAsics()
 
 if len(activeAsics) == 0:
         print("no active ASICs found. Exiting...")
-        exit()
-else:
-        print("active ASICs found: ")
-        print(activeAsics)
+        sys.exit(1)
+print("active ASICs found: ")
+print(activeAsics)
 
-
-#--------------
-# trigger modes
-if args.trigger == "none":
-        print("### self-triggering mode ###")
-if args.trigger == "int":
-        # Enable INTERNAL triggers from FEB/D to J15
-        daqd.write_config_register_tgr(8, 0x21A, 0x81)
-        daqd.setTestPulsePLL(100, int(1./(args.freq*6.25e-06)), args.phase, False)
+# ASIC used to timetag the external trigger pulses
+extAsic = None
 if args.trigger == "ext":
-        # Enable EXTERNAL L1 trigger source from J15
-        daqd.write_config_register_tgr(8, 0x21A, 0x01)
-        #ext_delay = 1917 # Delay added by FPGA in 6.25 ns increments
-        #daqd.write_config_register_tgr(64, 0x02A0, (1<<63) | (0<<62) | (3 << 48) | ( args.prescale << 16) | (ext_delay) ) # prescale: 0..63 -- 0 is 0%, 63 is 63/64%
+        matches = [ asic for asic in activeAsics if asic[2] == args.extTrigger[0] ]
+        if len(matches) != 1:
+                print("[ERROR] --ext-trigger-channel: chipID %d found %d times among the active ASICs. Exiting..." % (args.extTrigger[0], len(matches)))
+                sys.exit(1)
+        extAsic = matches[0]
 
+missing = fixAsics - set(chipID for portID, slaveID, chipID in activeAsics)
+if missing:
+        print("[WARNING] --fix-asic: chipID(s) %s not active" % sorted(missing))
 
-#--------------------------------------------------------------------
-# enable ALDO in case needed (it's only on even ASICs, e.g. 0,2,4...)
-#if args.aldo:
-#        hvdac_config = daqd.get_hvdac_config()
-#        for portID, slaveID, railID in hvdac_config.keys():
-#                # set 48 V as ALDO input bias (should not exceed this value)
-#                hvdac_config[(portID, slaveID, railID)] = systemConfig.mapBiasChannelVoltageToDAC((portID, slaveID, railID), 46)
-#        daqd.set_hvdac_config(hvdac_config)
-
-
-#------------------------------------------------
-# enable required channels (all if not specified)
-for portID, slaveID, chipID in activeAsics:
-        ac = asicsConfig[(portID, slaveID, chipID)]
-        for channelID in range(32):
-                cc = ac.channelConfig[channelID]
-                cc.setValue("c_tgr_main", 0b11)
-
-if( args.enChannels ):
-        for portID, slaveID, chipID in activeAsics:
-                ac = asicsConfig[(portID, slaveID, chipID)]
-                for channelID in args.enChannels:
-                        cc = ac.channelConfig[int(channelID)]
-                        cc.setValue("c_tgr_main", 0b00)
-
-else:
-        for portID, slaveID, chipID in activeAsics:
-                ac = asicsConfig[(portID, slaveID, chipID)]
-                for channelID in range(32):
-                        cc = ac.channelConfig[channelID]
-                        cc.setValue("c_tgr_main", 0b00)
-
-if args.trigger == "ext":
-        #for portID, slaveID, chipID in activeAsics:
-        #        if chipID%2 != 0:
-        #                continue
-        #        gc = asicsConfig[(portID, slaveID, chipID)].globalConfig
-        #        # Enable L1 trigger for even ASICs (with flex and ALDO)
-        #        if args.l1 :
-        #                gc.setValue("c_l1_enable", 0b01)
-        #        else:
-        #                gc.setValue("c_l1_enable", 0b00)
-        #        gc.setValue("c_l1_latency", 484) # Delay expected by ASIC in 25 ns increments
-        # Use ASIC 0 channel 4 to timetag the trigger pulses
-        asicsConfig[(0, 0, 0)].globalConfig.setValue("c_ext_tp_en", 1)
-        asicsConfig[(0, 0, 0)].channelConfig[4].setValue("c_tgr_main", 0b01)
-
-asicsConfig0 = deepcopy(asicsConfig)
-daqd.openRawAcquisition(args.fileNamePrefix)
-cfg = deepcopy(asicsConfig0)
-
-#--------------------------------
-# scan on thresholds and / or ov
-for ith1 in ith1_list:
-        for ith2 in ith2_list:
-                for ithe in ithe_list:
-                        for ov in ov_list:
-                                
-                                for portID, slaveID, chipID in activeAsics:
-                                        ac = cfg[(portID, slaveID, chipID)]
-                                        for channelID in range(32):
-                                                cc = ac.channelConfig[int(channelID)]
-                                                
-                                                if args.delayT:
-                                                        cc.setValue("cfg_a2_dcr_delay_t",int(args.delayT,2))
-                                                if args.delayE:
-                                                        cc.setValue("cfg_a2_dcr_delay_e",int(args.delayE,2))
-                                                if args.attGain:
-                                                        cc.setValue("cfg_a2_attenuator_gain",args.attGain)
-                                                if args.trimT:
-                                                        cc.setValue("cfg_a2_pulse_trim_t",int(args.trimT))
-                                                if args.trimE:
-                                                        cc.setValue("cfg_a2_pulse_trim_e",int(args.trimE))
-                                                if args.minq:
-                                                        cc.setValue("c_min_q",int(args.minq))
-                                                if args.maxq:
-                                                        cc.setValue("c_max_q",int(args.maxq))
-                                                
-                                                # raw thresholds
-                                                #dac_setting_ith1 = int(ith1)
-                                                #dac_setting_ith2 = int(ith2)
-                                                #dac_setting_ithe = int(ithe)
-                                                # baseline-subtracted thresholds
-                                                dac_setting_ith1 = min( 63, systemConfig.mapAsicChannelThresholdToDAC((portID, slaveID, chipID, channelID), "vth_t1", int(ith1)) )
-                                                dac_setting_ith2 = min( 63, systemConfig.mapAsicChannelThresholdToDAC((portID, slaveID, chipID, channelID), "vth_t2", int(ith2)) )
-                                                dac_setting_ithe = min( 63, systemConfig.mapAsicChannelThresholdToDAC((portID, slaveID, chipID, channelID), "vth_e", int(ithe)) )
-                                                # T1-relative T2 threshold
-                                                if args.ith2rel:
-                                                        dac_setting_ith2 = min( 63, systemConfig.mapAsicChannelThresholdToDAC((portID, slaveID, chipID, channelID), "vth_t2", int(ith1)+int(ith2)) )                                                        
-                                                cc.setValue("cfg_a3_ith_t1", dac_setting_ith1)
-                                                cc.setValue("cfg_a3_ith_t2", dac_setting_ith2)
-                                                cc.setValue("cfg_a3_ith_e", dac_setting_ithe)                                                
-                                                ############# FIXME
-                                                if chipID == 2:
-                                                        print("\n\n[WARNING] hard-coded values for chipID 2\n\n")
-                                                        dac_setting_ith1 = min( 63, systemConfig.mapAsicChannelThresholdToDAC((portID, slaveID, chipID, channelID), "vth_t1", 20) )
-                                                        dac_setting_ith2 = min( 63, systemConfig.mapAsicChannelThresholdToDAC((portID, slaveID, chipID, channelID), "vth_t2", 7) )
-                                                        dac_setting_ithe = min( 63, systemConfig.mapAsicChannelThresholdToDAC((portID, slaveID, chipID, channelID), "vth_e",   1) ) # was 1, changed to 10 for ithe data taking
-                                                        cc.setValue("cfg_a3_ith_t1", dac_setting_ith1)
-                                                        cc.setValue("cfg_a3_ith_t2", dac_setting_ith2)
-                                                        cc.setValue("cfg_a3_ith_e", dac_setting_ithe)
-                                                        cc.setValue("cfg_a2_attenuator_gain",2)
-                                                        cc.setValue("cfg_a2_dcr_delay_e",0b1111111)
-                                                        cc.setValue("cfg_a2_pulse_trim_t",int(15))
-                                                #######################                                                                                                
-                                                if channelID == 0:
-                                                        print(("%d %d %d %d : %d,%d,%d") % (portID,slaveID,chipID,channelID,dac_setting_ith1,dac_setting_ith2,dac_setting_ithe))
-                                
-                                if( args.fixChannels ):
-                                        for ac in list(cfg.values()):
-                                                for ch in args.fixChannels:                                                        
-                                                        print("fixing channel %d" % int(ch))                                                                                                                
-                                                        cc = ac.channelConfig[int(ch)]
-                                                        dac_setting_ith1 = systemConfig.mapAsicChannelThresholdToDAC((portID, slaveID, chipID, channelID), "vth_t1", int(10))
-                                                        cc.setValue("cfg_a3_ith_t1", dac_setting_ith1)
-                                                        dac_setting_ith2 = systemConfig.mapAsicChannelThresholdToDAC((portID, slaveID, chipID, channelID), "vth_t2", int(10))
-                                                        cc.setValue("cfg_a3_ith_t2", dac_setting_ith2)
-                                
-                                if not args.aldo:
-                                        biasVoltageConfig = daqd.get_hvdac_config()
-                                        for key in daqd.getActiveBiasChannels():
-                                                offset, prebd, bd, over__ = systemConfig.getBiasChannelDefaultSettings(key)
-                                                vset = offset + bd + float(ov) + ovDrop
-                                                dac_setting = systemConfig.mapBiasChannelVoltageToDAC(key, vset)
-                                                biasVoltageConfig[key] = dac_setting
-                                                daqd.set_hvdac_config(biasVoltageConfig)
-                                
-                                if args.aldo:
-                                        for portID, slaveID, chipID in activeAsics:
-                                                if chipID%2 != 0:
-                                                        continue
-                                                gc = (cfg[(portID, slaveID, chipID)]).globalConfig
-                                                gc.setValue("c_aldo_en", 0b11)
-                                                for aldoID in ['A', 'B']:
-                                                        bd, over__ = systemConfig.getBiasChannelDefaultSettingsAldo((portID, slaveID, chipID, aldoID))
-                                                        dac = systemConfig.mapALDOVoltageToDAC((portID, slaveID, chipID, aldoID),bd,float(ov)+ovDrop)
-                                                        ### FIXME####################
-                                                        #if chipID == 2:
-                                                        #        dac = systemConfig.mapALDOVoltageToDAC((portID, slaveID, chipID, aldoID),bd,3.5)
-                                                        ##########################
-                                                        gc.setValue("Valdo_%s_DAC"%aldoID, dac)
-
-                                daqd.setAsicsConfig(cfg)
-                                sleep(0.1)
-                                if args.wait:
-                                        sleep(60.)
-                                        args.wait = False
-                                print("ov: %3.1f,   ith1: %2d,   ith2: %2d,   ithe: %2d" % (float(ov), int(ith1), int(ith2), int(ithe)))
-                                print(">>> t1: " + str(((cfg[(0,0,0)]).channelConfig[0]).getValue("cfg_a3_ith_t1")))
-                                print(">>> t2: " + str(((cfg[(0,0,0)]).channelConfig[0]).getValue("cfg_a3_ith_t2")))
-                                print(">>> e: " + str(((cfg[(0,0,0)]).channelConfig[0]).getValue("cfg_a3_ith_e")))
-                                daqd.acquire(args.time, float(ov), 10000*(int(ith1)+1)+100*(int(ith2)+1)+int(ithe)+1)
-                                        
-
-#-------------------------
-# switch off bias voltages
-systemConfig.loadToHardware(daqd, bias_enable=config.APPLY_BIAS_OFF)
-
+# ALDOs are enabled on all ASICs, their voltage is set where ALDO settings are available
+aldoAsics = []
+biasChannels = []
 if args.aldo:
         for portID, slaveID, chipID in activeAsics:
-                if chipID%2 != 0:
-                        continue
-                gc = (cfg[(portID, slaveID, chipID)]).globalConfig
-                gc.setValue("c_aldo_en", 0b00)
-        daqd.setAsicsConfig(cfg)
-        
-daqd.setTestPulseNone()
+                try:
+                        for aldoID in ['A', 'B']:
+                                systemConfig.getBiasChannelDefaultSettingsAldo((portID, slaveID, chipID, aldoID))
+                        aldoAsics.append((portID, slaveID, chipID))
+                except KeyError:
+                        print("[WARNING] no ALDO settings for ASIC %s: ALDO enabled, but its DAC is not set" % str((portID, slaveID, chipID)))
+else:
+        # bias channels with an entry in the bias settings table
+        for key in daqd.getActiveBiasChannels():
+                try:
+                        systemConfig.getBiasChannelDefaultSettings(key)
+                        biasChannels.append(key)
+                except KeyError:
+                        pass
+        print("bias channels with settings: %d / %d" % (len(biasChannels), len(daqd.getActiveBiasChannels())))
+
+
+#----------------------------
+# run number and output files
+if args.fileNamePrefix:
+        fileNamePrefix = args.fileNamePrefix
+        configCopyName = os.path.join(os.path.dirname(fileNamePrefix), "config_%s.ini" % os.path.basename(fileNamePrefix))
+else:
+        with open(LAST_RUN) as f:
+                run = int(f.read().split()[0]) + 1
+        with open(LAST_RUN, 'w') as f:
+                f.write(str(run))
+        fileNamePrefix = os.path.join(RAW_DIR, "run%04d" % run)
+        configCopyName = os.path.join(RAW_DIR, "config_run%d.ini" % run)
+
+
+#---------------------
+# copy the config file
+shutil.copyfile(args.config, configCopyName)
+with open(configCopyName, 'a') as f:
+        f.write("\n# acquire_sipm_data_scan\n")
+        f.write("# date: %s\n" % strftime("%Y-%m-%d %H:%M:%S"))
+        f.write("# command: %s\n" % shlex.join(sys.argv))
+        for key, value in sorted(vars(args).items()):
+                f.write("# %s = %s\n" % (key, value))
+        if fixAsics:
+                f.write("# FIX_ASIC_SETTINGS = %s\n" % FIX_ASIC_SETTINGS)
+        if fixChannels:
+                f.write("# FIX_CHANNEL_SETTINGS = %s\n" % FIX_CHANNEL_SETTINGS)
+
+
+#---------------------
+# scan steps and summary
+# ov is the outermost loop, so that the bias changes as few times as possible
+steps = list(itertools.product(args.ov, args.ith1, args.ith2, args.ithe))
+nSteps = len(steps)
+
+print("\noutput:          %s" % fileNamePrefix)
+print("config copy:     %s" % configCopyName)
+print("steps:           %d  (ov: %d, ith1: %d, ith2: %d, ithe: %d)" % (nSteps, len(args.ov), len(args.ith1), len(args.ith2), len(args.ithe)))
+print("acquisition:     %d x %.1f s = %.1f min (+ overhead%s)" % (nSteps, args.time, nSteps*args.time/60., args.wait and ", + 60 s wait" or ""))
+if args.trigger == "ext":
+        print("ext. trigger:    ASIC %s, channel %d" % (str(extAsic), args.extTrigger[1]))
+def describe(fix):
+        return "ith1 = %d, ith2 = %d, ithe = %d, attGain = %d, delayE = %s, trimT = %d" % (
+                fix["ith1"], fix["ith2"], fix["ithe"], fix["attGain"], bin(fix["delayE"]), fix["trimT"])
+
+if fixAsics:
+        print("\n[WARNING] fixed ASIC(s) %s: %s" % (sorted(fixAsics), describe(FIX_ASIC_SETTINGS)))
+if fixChannels:
+        print("\n[WARNING] fixed channel(s) %s: %s" % (sorted(fixChannels), describe(FIX_CHANNEL_SETTINGS)))
+
+
+def thr_dac(key, vth_str, value):
+        return max(0, min(63, systemConfig.mapAsicChannelThresholdToDAC(key, vth_str, value)))
+
+# fixed settings of a channel (None if not fixed): --fix-channels has precedence over --fix-asic
+def fixed_settings(chipID, channelID):
+        if channelID in fixChannels:
+                return FIX_CHANNEL_SETTINGS
+        if chipID in fixAsics:
+                return FIX_ASIC_SETTINGS
+        return None
+
+def set_thresholds(cfg, ith1, ith2, ithe):
+        for (portID, slaveID, chipID), ac in cfg.items():
+                for channelID, cc in enumerate(ac.channelConfig):
+                        fix = fixed_settings(chipID, channelID)
+                        if fix:
+                                t1, t2, e = fix["ith1"], fix["ith2"], fix["ithe"]
+                        else:
+                                t1, t2, e = ith1, (ith1 + ith2 if args.ith2rel else ith2), ithe
+                        key = (portID, slaveID, chipID, channelID)
+                        cc.setValue("cfg_a3_ith_t1", thr_dac(key, "vth_t1", t1))
+                        cc.setValue("cfg_a3_ith_t2", thr_dac(key, "vth_t2", t2))
+                        cc.setValue("cfg_a3_ith_e",  thr_dac(key, "vth_e",  e))
+
+def set_ov(cfg, ov):
+        vov = ov + args.ovDrop
+        if args.aldo:
+                for portID, slaveID, chipID in aldoAsics:
+                        gc = cfg[(portID, slaveID, chipID)].globalConfig
+                        for aldoID in ['A', 'B']:
+                                bd, over__ = systemConfig.getBiasChannelDefaultSettingsAldo((portID, slaveID, chipID, aldoID))
+                                dac = systemConfig.mapALDOVoltageToDAC((portID, slaveID, chipID, aldoID), bd, vov)
+                                gc.setValue("Valdo_%s_DAC" % aldoID, dac)
+        else:
+                hvdacConfig = daqd.get_hvdac_config()
+                for key in biasChannels:
+                        offset, prebd, bd, over__ = systemConfig.getBiasChannelDefaultSettings(key)
+                        hvdacConfig[key] = systemConfig.mapBiasChannelVoltageToDAC(key, offset + bd + vov)
+                daqd.set_hvdac_config(hvdacConfig)
+
+
+iStep = 0
+try:
+        #--------------
+        # trigger modes
+        if args.trigger == "none":
+                print("### self-triggering mode ###")
+        elif args.trigger == "int":
+                # Enable INTERNAL triggers from FEB/D to J15
+                daqd.write_config_register_tgr(8, 0x21A, 0x81)
+                daqd.setTestPulsePLL(100, int(1./(args.freq*6.25e-06)), args.phase, False)
+        elif args.trigger == "ext":
+                # Enable EXTERNAL L1 trigger source from J15
+                daqd.write_config_register_tgr(8, 0x21A, 0x01)
+                #ext_delay = 1917 # Delay added by FPGA in 6.25 ns increments
+                #daqd.write_config_register_tgr(64, 0x02A0, (1<<63) | (0<<62) | (3 << 48) | ( args.prescale << 16) | (ext_delay) ) # prescale: 0..63 -- 0 is 0%, 63 is 63/64%
+
+
+        #--------------------------------------------------------------------
+        # ALDO input bias from the on-board HV DACs: we normally use an external power supply
+        #if args.aldo:
+        #        hvdac_config = daqd.get_hvdac_config()
+        #        for portID, slaveID, railID in hvdac_config.keys():
+        #                # set 48 V as ALDO input bias (should not exceed this value)
+        #                hvdac_config[(portID, slaveID, railID)] = systemConfig.mapBiasChannelVoltageToDAC((portID, slaveID, railID), 46)
+        #        daqd.set_hvdac_config(hvdac_config)
+
+
+        #-------------------------------------------------------------
+        # settings not scanned: enabled channels (all if not specified),
+        # delay, trim, attenuator gain, charge window, ALDO enable
+        for (portID, slaveID, chipID), ac in asicsConfig.items():
+                for channelID, cc in enumerate(ac.channelConfig):
+                        fix     = fixed_settings(chipID, channelID)
+                        attGain = fix["attGain"] if fix else args.attGain
+                        delayE  = fix["delayE"]  if fix else args.delayE
+                        trimT   = fix["trimT"]   if fix else args.trimT
+                        enabled = args.enChannels is None or channelID in args.enChannels
+                        cc.setValue("c_tgr_main", 0b00 if enabled else 0b11)
+                        if args.delayT is not None:
+                                cc.setValue("cfg_a2_dcr_delay_t", args.delayT)
+                        if delayE is not None:
+                                cc.setValue("cfg_a2_dcr_delay_e", delayE)
+                        if attGain is not None:
+                                cc.setValue("cfg_a2_attenuator_gain", attGain)
+                        if trimT is not None:
+                                cc.setValue("cfg_a2_pulse_trim_t", trimT)
+                        if args.trimE is not None:
+                                cc.setValue("cfg_a2_pulse_trim_e", args.trimE)
+                        if args.minq is not None:
+                                cc.setValue("c_min_q", args.minq)
+                        if args.maxq is not None:
+                                cc.setValue("c_max_q", args.maxq)
+                if args.aldo:
+                        ac.globalConfig.setValue("c_aldo_en", 0b11)
+
+        if args.trigger == "ext":
+                #for portID, slaveID, chipID in activeAsics:
+                #        if chipID%2 != 0:
+                #                continue
+                #        gc = asicsConfig[(portID, slaveID, chipID)].globalConfig
+                #        # Enable L1 trigger for even ASICs (with flex and ALDO)
+                #        if args.l1 :
+                #                gc.setValue("c_l1_enable", 0b01)
+                #        else:
+                #                gc.setValue("c_l1_enable", 0b00)
+                #        gc.setValue("c_l1_latency", 484) # Delay expected by ASIC in 25 ns increments
+                # Use the --ext-trigger-channel ASIC/channel to timetag the trigger pulses
+                asicsConfig[extAsic].globalConfig.setValue("c_ext_tp_en", 1)
+                asicsConfig[extAsic].channelConfig[args.extTrigger[1]].setValue("c_tgr_main", 0b01)
+
+        daqd.openRawAcquisition(fileNamePrefix)
+
+        #--------------------------------
+        # scan on ov and / or thresholds
+        lastOV = None
+        for iStep, (ov, ith1, ith2, ithe) in enumerate(steps, 1):
+                if ov != lastOV:
+                        set_ov(asicsConfig, ov)
+                        lastOV = ov
+                set_thresholds(asicsConfig, ith1, ith2, ithe)
+                daqd.setAsicsConfig(asicsConfig)
+                sleep(0.1)
+                if args.wait and iStep == 1:
+                        print("waiting 60 s before starting the run...")
+                        sleep(60.)
+
+                print("\n[%3d/%d]   ov: %3.1f,   ith1: %2d,   ith2: %2d,   ithe: %2d" % (iStep, nSteps, ov, ith1, ith2, ithe))
+                for portID, slaveID, chipID in activeAsics:
+                        cc = asicsConfig[(portID, slaveID, chipID)].channelConfig[0]
+                        print("   %d %d %d ch0 DAC t1,t2,e : %d,%d,%d" % (portID, slaveID, chipID,
+                                cc.getValue("cfg_a3_ith_t1"), cc.getValue("cfg_a3_ith_t2"), cc.getValue("cfg_a3_ith_e")))
+                daqd.acquire(args.time, float(ov), 10000*(ith1+1)+100*(ith2+1)+ithe+1)
+
+except KeyboardInterrupt:
+        print("\n[WARNING] scan interrupted at step %d/%d" % (iStep, nSteps))
+
+finally:
+        #-------------------------
+        # switch off bias voltages
+        print("\nswitching off bias...")
+        if args.aldo:
+                cfg = daqd.getAsicsConfig()
+                for ac in cfg.values():
+                        ac.globalConfig.setValue("c_aldo_en", 0b00)
+                daqd.setAsicsConfig(cfg)
+        systemConfig.loadToHardware(daqd, bias_enable=config.APPLY_BIAS_OFF)
+        daqd.setTestPulseNone()
