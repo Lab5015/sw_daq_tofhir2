@@ -4,7 +4,7 @@ This document summarizes the port of the TOFHiR2 DAQ software from Python 2 / Ce
 It also records what we learned about **FEB/D firmware versions and the software changes each one requires**.
 Read that part before upgrading the firmware.
 
-Last updated: 2026-10-20.
+Last updated: 2026-11-30.
 
 ---
 
@@ -23,6 +23,12 @@ Last updated: 2026-10-20.
 |---|---|---|
 | `tofhir2b-py3-alma9` | `42011d0` (CentOS 7 version) | firmware **currently** on the FEB/D |
 | `tofhir2b-py3-alma9-newfw` | `9b03740` (GitHub `tofhir2b`, 2025-08-06) | **new** firmware (`firmware/febd_working.bin`, `firmware/adapter_working.bin`) |
+
+**2026-11-30:** `pc-mtd-mib01` was reinstalled with AlmaLinux 9.9. Its users' `python3` is **3.12**, with ROOT 6.40.04
+built in `/opt` (PyROOT for 3.12) and gcc 14 (gcc-toolset-14), both set up in `/etc/profile.d/hep-sw.sh`.
+The software (`tofhir2b-py3-alma9`) is in `~/DAQ/sw_daq_tofhir2b`. It builds with no errors or warnings, all
+Python scripts compile with Python 3.12 and import both `petsys` and `ROOT`; not yet tested with the FEB/D on that PC.
+For this, `shm_raw` was ported from Boost.Python (only available for Python 3.9 on EL9) to pybind11 (see §3).
 
 ### 1.1 Scripts edited inside `build/` on CentOS 7
 
@@ -142,17 +148,26 @@ sent by the `UDPFrameServer` constructor, and it is discarded.
 ## 3. Installing and building on AlmaLinux 9
 
 ```bash
-sudo sh INSTALL_SW_REQUIREMENTS_ALMA9.sh      # EPEL + CRB, boost, ROOT, python3-*, pip install bitarray pandas
+# system Python 3.9 + ROOT from EPEL (pc-mtd-tray):
+sudo sh INSTALL_SW_REQUIREMENTS_ALMA9.sh        # EPEL + CRB, boost, pybind11, ROOT, python3-*, pip install bitarray pandas
+# or Python 3.12 + ROOT built from source, already installed (pc-mtd-mib01):
+sudo sh INSTALL_SW_REQUIREMENTS_ALMA9_PY312.sh  # boost, iniparser, python3.12-pybind11, pip install bitarray pandas pyserial
+
 mkdir build && cd build && cmake .. && make
-source daqd.sh                                # starts daqd --daq-type GBE
+sh ../TBScripts/daqd.sh &                       # starts daqd --daq-type GBE
 ./init_system --config ../config/2C/config_ith1_attGain0.ini
 ```
 
 Notes:
-- **Python version:** AlmaLinux 9 Boost.Python (`libboost_python39`) and `python3-root` are built for the system
-  Python 3.9, i.e. `python3`. If Python 3.11 is also installed, CMake would pick it and the build would fail
-  (`boost_python311Config.cmake` not found). This is why `CMakeLists.txt` uses the `python3` found in `PATH`.
+- **Python version:** the `shm_raw` module (shared memory reader used by `daqd.py`) must be built for the same Python
+  that runs the DAQ scripts, and that Python must also have PyROOT. `CMakeLists.txt` therefore uses the `python3`
+  found in `PATH`: 3.9 with `python3-root` from EPEL (pc-mtd-tray), 3.12 with the ROOT in `/opt` (pc-mtd-mib01).
   Another interpreter can be forced with `cmake -DPython3_EXECUTABLE=...`.
+- **pybind11 instead of Boost.Python (2026-11-30):** on EL9 Boost.Python exists only for Python 3.9
+  (`libboost_python39`), so `src/raw_data/shm_raw_py.cpp` now uses pybind11 (`pybind11-devel` for 3.9,
+  `python3.12-pybind11-devel` for 3.12, or `pip install pybind11`). The interface is unchanged; on pc-mtd-tray the
+  old and new modules return identical values on the live `daqd` shared memory (16384 frames, `events_as_bytes`).
+- The GUI (`start_gui`) needs `gi` (`python3-gobject`), which on EL9 is packaged only for Python 3.9.
 - If a CMake configuration fails, delete the `build` directory before retrying: the cache persists.
 - `bitarray` and `pandas` are not RPM packages on EL9: they are installed with pip.
 - **`root-minuit` is required** (in the install script). Without it ROOT cannot create the `Minuit` and `Linear`
@@ -243,9 +258,10 @@ Manual fixes (errors that Python 3 does not report, but that produce wrong data)
   - `Lab5015_utils`: added the missing `serialClient` import.
 
 ### 4.2 C++ and build
-- `CMakeLists.txt`: `find_package(Python3)` and Boost `python39`, policy CMP0167, choice of `python3`,
-  `BOOST_BIND_GLOBAL_PLACEHOLDERS` for `shm_raw_py`.
-- `INSTALL_SW_REQUIREMENTS_ALMA9.sh`: new install script (tested in an AlmaLinux 9 container).
+- `CMakeLists.txt`: `find_package(Python3)`, policy CMP0167, choice of `python3`; `shm_raw_py` built with
+  pybind11 (`pybind11_add_module`) instead of Boost.Python, Boost only for `regex`.
+- `INSTALL_SW_REQUIREMENTS_ALMA9.sh`: new install script (tested in an AlmaLinux 9 container);
+  `INSTALL_SW_REQUIREMENTS_ALMA9_PY312.sh` for Python 3.12 with ROOT built from source.
 - `SystemConfig.cpp`: `const char*` for iniparser 4 (CentOS 7 version only; already fixed in the GitHub version).
 - `convert_raw_to_event.cpp`, `convert_raw_to_trigger.cpp`: added `#include <iostream>` (gcc 11).
 - `FrameServer.cpp`, `DAQFrameServer.cpp`: added the missing `return` in non-void functions
