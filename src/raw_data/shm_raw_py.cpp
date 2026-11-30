@@ -1,7 +1,8 @@
 #include <stdio.h>
+#include <stdlib.h>
 
-#include <boost/python.hpp>
-using namespace boost::python;
+#include <pybind11/pybind11.h>
+namespace py = pybind11;
 
 #include "shm_raw.hpp"
 using namespace PETSYS;
@@ -20,7 +21,7 @@ struct unpacked_event_t {
 };
 
 
-static object events_as_bytes(SHM_RAW &self, int start, int end)
+static py::bytes events_as_bytes(SHM_RAW &self, int start, int end)
 {
 	auto shm_raw_size = self.getSizeInFrames();
 	int total_events = 0;
@@ -51,17 +52,15 @@ static object events_as_bytes(SHM_RAW &self, int start, int end)
 		}
 	}
 
-	PyObject* py_buf = PyBytes_FromStringAndSize((char *)buf, buffer_size);
+	py::bytes retval((char *)buf, buffer_size);
 	free(buf);
-	object retval = object(handle<>(py_buf));
 	return retval;
 }
 
-BOOST_PYTHON_MODULE(shm_raw)
+PYBIND11_MODULE(shm_raw, m)
 {
-
-
-	class_<SHM_RAW>("SHM_RAW", init<std::string>())
+	py::class_<SHM_RAW>(m, "SHM_RAW")
+		.def(py::init<std::string>())
 		.def("getSizeInBytes", &SHM_RAW::getSizeInBytes)
 		.def("getSizeInFrames", &SHM_RAW::getSizeInFrames)
 		.def("getFrameSize", &SHM_RAW::getFrameSize)
@@ -76,6 +75,6 @@ BOOST_PYTHON_MODULE(shm_raw)
 		.def("getQFine", &SHM_RAW::getQFine)
 		.def("getTacID", &SHM_RAW::getTacID)
 		.def("getChannelID", &SHM_RAW::getChannelID)
-		.def("events_as_bytes", &events_as_bytes, (arg("self"), arg("start"), arg("end")))
+		.def("events_as_bytes", &events_as_bytes, py::arg("start"), py::arg("end"))
 	;
 }

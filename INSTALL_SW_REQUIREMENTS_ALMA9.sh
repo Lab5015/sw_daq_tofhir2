@@ -11,7 +11,8 @@ gcc-c++ \
 make \
 cmake \
 boost-devel \
-boost-python3 \
+pybind11-devel \
+python3-pybind11 \
 iniparser-devel \
 root \
 root-gui-fitpanel \

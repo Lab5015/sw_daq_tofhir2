@@ -4,17 +4,21 @@ project(sw_daq_tofpet2)
 if(POLICY CMP0167)
 	cmake_policy(SET CMP0167 NEW)
 endif()
-# Prefer the system "python3" (3.9 on AlmaLinux 9), which boost-python3 and
-# python3-root are built against, over other installed versions (e.g. 3.11).
-# Override with -DPython3_EXECUTABLE=/path/to/python
+# Use the "python3" found in PATH, i.e. the one the DAQ scripts run with and PyROOT is
+# built for (3.9 with the EPEL ROOT, 3.12 with the ROOT in /opt on pc-mtd-mib01),
+# over other installed versions. Override with -DPython3_EXECUTABLE=/path/to/python
 if(NOT Python3_EXECUTABLE)
 	find_program(Python3_EXECUTABLE NAMES python3 NO_CACHE)
 endif()
-find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
-find_package(Boost REQUIRED COMPONENTS python${Python3_VERSION_MAJOR}${Python3_VERSION_MINOR} regex)
+find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
+# pybind11 from the RPM (pybind11-devel, python3.12-pybind11-devel) or from pip
+execute_process(COMMAND ${Python3_EXECUTABLE} -m pybind11 --cmakedir
+	OUTPUT_VARIABLE pybind11_PIP_DIR OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+find_package(pybind11 CONFIG REQUIRED HINTS ${pybind11_PIP_DIR})
+find_package(Boost REQUIRED COMPONENTS regex)
 include(CheckIncludeFiles)
 
-include_directories(${Boost_INCLUDE_DIRS} ${Python3_INCLUDE_DIRS})
+include_directories(${Boost_INCLUDE_DIRS})
 link_libraries("rt" "pthread")
 
 include_directories("src/raw_data")
@@ -40,11 +44,9 @@ string(STRIP ${ROOT_LIBS} ROOT_LIBS)
 execute_process(COMMAND root-config --cflags OUTPUT_VARIABLE ROOT_CXX_FLAGS)
 string(STRIP ${ROOT_CXX_FLAGS} ROOT_CXX_FLAGS)
 
-link_libraries(${Boost_LIBRARIES} ${Python3_LIBRARIES} "-liniparser")
-add_library(shm_raw_py MODULE "src/raw_data/shm_raw.cpp" "src/raw_data/shm_raw_py.cpp")
-set_target_properties(shm_raw_py PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/petsys OUTPUT_NAME shm_raw PREFIX "")
-# boost/python.hpp pulls in the deprecated boost/bind.hpp: keep the old placeholders and silence the note
-target_compile_definitions(shm_raw_py PRIVATE BOOST_BIND_GLOBAL_PLACEHOLDERS)
+link_libraries(${Boost_LIBRARIES} "-liniparser")
+pybind11_add_module(shm_raw_py MODULE "src/raw_data/shm_raw.cpp" "src/raw_data/shm_raw_py.cpp")
+set_target_properties(shm_raw_py PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/petsys OUTPUT_NAME shm_raw)
 
 configure_file("src/petsys_py_lib/__init__.py" "petsys/__init__.py" COPYONLY)
 configure_file("src/petsys_py_lib/tofhir2.py" "petsys/tofhir2.py" COPYONLY)
