@@ -64,6 +64,7 @@ configure_file("src/petsys_util/acquire_sipm_IV_scan" "acquire_sipm_IV_scan" COP
 configure_file("src/petsys_util/acquire_sipm_stressTest" "acquire_sipm_stressTest" COPYONLY)
 configure_file("src/petsys_util/scan_aldo_hv" "scan_aldo_hv" COPYONLY)
 configure_file("src/petsys_util/convert.py" "convert.py" COPYONLY)
+configure_file("TBScripts/convert_TB_opt.py" "convert_TB_opt.py" COPYONLY)
 configure_file("src/petsys_util/create_ALDO_calibration_combined.py" "create_ALDO_calibration_combined.py" COPYONLY)
 configure_file("src/petsys_util/make_bias_calibration_table" "make_bias_calibration_table" COPYONLY)
 configure_file("src/petsys_util/make_simple_bias_settings_table" "make_simple_bias_settings_table" COPYONLY)
@@ -130,6 +131,9 @@ target_link_libraries("convert_raw_to_trigger" common)
 
 add_executable("convert_raw_to_event" "src/petsys_util/convert_raw_to_event.cpp" )
 target_link_libraries("convert_raw_to_event" common)
+
+add_executable("convert_raw_to_event_triggerExt" "src/petsys_util/convert_raw_to_event.cpp")
+target_link_libraries("convert_raw_to_event_triggerExt" common)
 
 add_executable("convert_raw_to_coincidence" "src/petsys_util/convert_raw_to_coincidence.cpp" )
 target_link_libraries("convert_raw_to_coincidence" common)

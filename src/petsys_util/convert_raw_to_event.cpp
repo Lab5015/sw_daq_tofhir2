@@ -27,6 +27,7 @@ private:
 	int hitLimitToWrite;
 	int eventFractionToWrite;
 	long long eventCounter;
+	long long triggerDelayPs;
         
         int refChannel;
         
@@ -77,12 +78,13 @@ private:
 	} __attribute__((__packed__));
 	
 public:
-  DataFileWriter(char *fName, double frequency, FILE_TYPE fileType, int hitLimitToWrite, int eventFractionToWrite, bool coincidence, int refChannel, TFile* pedestalFile) {
+  DataFileWriter(char *fName, double frequency, FILE_TYPE fileType, int hitLimitToWrite, int eventFractionToWrite, bool coincidence, int refChannel, TFile* pedestalFile, long long triggerDelayPs) {
 		this->frequency = frequency;
 		this->fileType = fileType;
 		this->hitLimitToWrite = hitLimitToWrite;
 		this->eventFractionToWrite = eventFractionToWrite;
 		this->eventCounter = 0;
+		this->triggerDelayPs = triggerDelayPs;
                 this->refChannel = refChannel;
                 this->pedestalFile = pedestalFile;
                 
@@ -102,6 +104,7 @@ public:
                 
 		stepBegin = 0;
                 brTimeLast = -1;
+                brTimeLastTmp = 0;
                 
 		if (fileType == FILE_ROOT){
 			hFile = new TFile(fName, "RECREATE");
@@ -248,7 +251,8 @@ public:
                                           if( brTimeLastTmp == 0 || (((long long)(h.time * Tps)) + tMin) < brTimeLastTmp )
                                             brTimeLastTmp = ((long long)(h.time * Tps)) + tMin;
                                           
-                                          brTime.emplace_back( ((long long)(h.time * Tps)) + tMin );
+                                          const long long timePs = ((long long)(h.time * Tps)) + tMin;
+                                          brTime.emplace_back(chID == 192 ? timePs - triggerDelayPs : timePs);
                                           brChannelID.emplace_back( chID );
                                           brToT.emplace_back( (h.timeEnd - h.time) * Tps );
 					  brT1Coarse.emplace_back( h.raw->time & 0x1FFF );
@@ -333,6 +337,7 @@ void displayHelp(char * program)
         fprintf(stderr,  "  --pedestals \t Use pedestals in energy reconstruction\n");
 	fprintf(stderr,  "  --daqv1 \t\t Parse DAQv1 data.\n");
 	fprintf(stderr,  "  --att  \t\t  Attenuator gain setting. Default: 4\n");
+	fprintf(stderr,  "  --trigger_delay N \t Subtract N ns from ROOT hit times on channel 192. Default: 0.\n");
 	fprintf(stderr,  "  --help \t\t Show this help message and exit \n");
 	
 };
@@ -353,9 +358,10 @@ int main(int argc, char *argv[])
 	long long eventFractionToWrite = 1024;
         bool coincidence = false;
         int refChannel = -1;
-        bool pedestals;
+        bool pedestals = false;
 	int parser_type = 0;
 	int att = 4;
+	long long triggerDelayPs = 0;
 
         static struct option longOptions[] = {
                 { "help", no_argument, 0, 0 },
@@ -368,7 +374,9 @@ int main(int argc, char *argv[])
 		{ "refChannel", required_argument, 0, 0 },
 		{ "pedestals", no_argument, 0, 0 },
 		{ "daqv1", no_argument, 0, 0 },
-		{ "att", required_argument, 0, 0 }
+		{ "att", required_argument, 0, 0 },
+		{ "trigger_delay", required_argument, 0, 0 },
+		{ 0, 0, 0, 0 }
         };
 
         while(true) {
@@ -397,6 +405,14 @@ int main(int argc, char *argv[])
                         case 8:         pedestals = true; break;
 			case 9:		parser_type = 1; break;
 			case 10:        att = atoi(optarg); break;
+			case 11:
+				try {
+					triggerDelayPs = 1000LL * boost::lexical_cast<int>(optarg);
+				} catch (const boost::bad_lexical_cast &) {
+					fprintf(stderr, "--trigger_delay expects an integer number of nanoseconds\n");
+					return 1;
+				}
+				break;
 
 			default:	displayUsage(argv[0]); exit(1);
 			}
@@ -441,7 +457,7 @@ int main(int argc, char *argv[])
 	unsigned long long mask = SystemConfig::LOAD_ALL;
 	SystemConfig *config = SystemConfig::fromFile(configFileName, mask, att);
 	
-	DataFileWriter *dataFileWriter = new DataFileWriter(outputFileName, reader->getFrequency(), fileType, hitLimitToWrite, eventFractionToWrite, coincidence, refChannel, pedestalFile);
+	DataFileWriter *dataFileWriter = new DataFileWriter(outputFileName, reader->getFrequency(), fileType, hitLimitToWrite, eventFractionToWrite, coincidence, refChannel, pedestalFile, triggerDelayPs);
 	
 	for(int stepIndex = 0; stepIndex < reader->getNSteps(); stepIndex++) {
 		float step1, step2;
